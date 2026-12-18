@@ -1,0 +1,327 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>My Battle Game</title>
+<style>
+body{margin:0;overflow:hidden;font-family:Arial,sans-serif;color:#fff;user-select:none}
+#hud{position:fixed;left:16px;bottom:16px}
+#hpbar{width:240px;height:20px;background:#0008;border:2px solid #fff}
+#hp{height:100%;width:100%;background:#3c3}
+#info{margin-top:6px;font-size:18px;text-shadow:0 0 4px #000}
+#board{position:fixed;right:16px;top:16px;background:#0006;padding:8px;font-size:14px;min-width:150px}
+#cross{position:fixed;left:50%;top:50%;width:6px;height:6px;margin:-3px;background:#fff;border-radius:50%;box-shadow:0 0 3px #000}
+#msg{position:fixed;left:0;right:0;top:35%;text-align:center;font-size:40px;text-shadow:0 0 6px #000;display:none}
+#help{position:fixed;left:16px;top:16px;background:#0006;padding:8px;font-size:13px;line-height:1.6}
+#flash{position:fixed;left:0;top:0;right:0;bottom:0;background:red;opacity:0;pointer-events:none;transition:opacity .3s}
+</style>
+</head>
+<body>
+<div id="help">Click = start &amp; shoot<br>W A S D = move<br>Shift = run<br>Space = jump<br>Q = build wall<br>Stay inside the purple storm!</div>
+<div id="board"></div>
+<div id="cross"></div>
+<div id="msg"></div>
+<div id="flash"></div>
+<div id="hud"><div id="hpbar"><div id="hp"></div></div><div id="info"></div></div>
+
+<script src="/socket.io/socket.io.js"></script>
+<script type="importmap">{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js"}}</script>
+<script type="module">
+import * as THREE from 'three';
+
+const name = (prompt('Your name?') || 'Player').slice(0, 12);
+const socket = io({ query: { name } });
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x87ceeb);
+scene.fog = new THREE.Fog(0x87ceeb, 60, 220);
+const camera = new THREE.PerspectiveCamera(70, innerWidth / innerHeight, 0.1, 500);
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setSize(innerWidth, innerHeight);
+document.body.appendChild(renderer.domElement);
+addEventListener('resize', () => {
+  camera.aspect = innerWidth / innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth, innerHeight);
+});
+
+scene.add(new THREE.AmbientLight(0xffffff, 0.7));
+const sun = new THREE.DirectionalLight(0xffffff, 0.8);
+sun.position.set(30, 60, 20);
+scene.add(sun);
+
+const ground = new THREE.Mesh(new THREE.PlaneGeometry(260, 260), new THREE.MeshStandardMaterial({ color: 0x3a9d3a }));
+ground.rotation.x = -Math.PI / 2;
+scene.add(ground);
+
+// trees
+let seed = 7;
+const rnd = () => { seed = (seed * 16807) % 2147483647; return seed / 2147483647; };
+const brown = new THREE.MeshStandardMaterial({ color: 0x6b4423 });
+const green = new THREE.MeshStandardMaterial({ color: 0x1f7a2e });
+for (let i = 0; i < 60; i++) {
+  const x = (rnd() - 0.5) * 190, z = (rnd() - 0.5) * 190;
+  const t = new THREE.Mesh(new THREE.CylinderGeometry(0.3, 0.4, 2), brown);
+  t.position.set(x, 1, z);
+  const l = new THREE.Mesh(new THREE.ConeGeometry(1.8, 4, 8), green);
+  l.position.set(x, 4, z);
+  scene.add(t, l);
+}
+
+// storm wall
+const stormMesh = new THREE.Mesh(
+  new THREE.CylinderGeometry(1, 1, 60, 64, 1, true),
+  new THREE.MeshBasicMaterial({ color: 0xaa44ff, transparent: true, opacity: 0.25, side: THREE.DoubleSide })
+);
+stormMesh.position.y = 30;
+stormMesh.scale.set(100, 1, 100);
+scene.add(stormMesh);
+
+// boxes (buildings + built walls)
+const boxes = [];
+const boxMeshes = {};
+function addBox(b) {
+  boxes.push(b);
+  const m = new THREE.Mesh(
+    new THREE.BoxGeometry(b.w, b.h, b.d),
+    new THREE.MeshStandardMaterial({ color: b.id < 0 ? 0x8d8d8d : 0xc8a165 })
+  );
+  m.position.set(b.x, b.h / 2, b.z);
+  scene.add(m);
+  boxMeshes[b.id] = m;
+}
+function removeBox(id) {
+  const i = boxes.findIndex((b) => b.id === id);
+  if (i >= 0) boxes.splice(i, 1);
+  if (boxMeshes[id]) { scene.remove(boxMeshes[id]); delete boxMeshes[id]; }
+}
+
+// players
+function label(text) {
+  const c = document.createElement('canvas');
+  c.width = 256; c.height = 64;
+  const g = c.getContext('2d');
+  g.font = 'bold 36px Arial'; g.textAlign = 'center';
+  g.strokeStyle = '#000'; g.lineWidth = 6; g.fillStyle = '#fff';
+  g.strokeText(text, 128, 44); g.fillText(text, 128, 44);
+  const s = new THREE.Sprite(new THREE.SpriteMaterial({ map: new THREE.CanvasTexture(c), depthTest: false }));
+  s.scale.set(3, 0.75, 1);
+  s.position.y = 2.7;
+  return s;
+}
+function makePlayer(color, nm) {
+  const g = new THREE.Group();
+  const body = new THREE.Mesh(new THREE.BoxGeometry(0.8, 1.5, 0.6), new THREE.MeshStandardMaterial({ color }));
+  body.position.y = 0.75;
+  const head = new THREE.Mesh(new THREE.SphereGeometry(0.4, 16, 16), new THREE.MeshStandardMaterial({ color: 0xffd9b3 }));
+  head.position.y = 1.9;
+  g.add(body, head);
+  if (nm) g.add(label(nm));
+  scene.add(g);
+  return g;
+}
+
+let myId = null;
+const me = { x: 0, y: 0, z: 0, vy: 0, hp: 100, dead: false };
+const meMesh = makePlayer(0xff3333);
+const others = {};
+function addOther(p) {
+  const g = makePlayer(0x3366ff, p.name);
+  g.position.set(p.x, p.y, p.z);
+  g.visible = !p.dead;
+  others[p.id] = { g, tx: p.x, ty: p.y, tz: p.z, ry: p.ry };
+}
+
+// HUD
+const $ = (id) => document.getElementById(id);
+function updateHud() {
+  $('hp').style.width = Math.max(0, me.hp) + '%';
+  $('hp').style.background = me.hp > 50 ? '#3c3' : me.hp > 25 ? '#ec3' : '#e33';
+  $('info').textContent = 'HP: ' + Math.max(0, me.hp);
+}
+let msgTimer;
+function showMsg(t, ms) {
+  $('msg').textContent = t;
+  $('msg').style.display = 'block';
+  clearTimeout(msgTimer);
+  if (ms) msgTimer = setTimeout(() => ($('msg').style.display = 'none'), ms);
+}
+
+// tracers
+const tracers = [];
+function tracer(d) {
+  const geo = new THREE.BufferGeometry().setFromPoints([
+    new THREE.Vector3(d.ox, d.oy - 0.3, d.oz),
+    new THREE.Vector3(d.ex, d.ey, d.ez)
+  ]);
+  const l = new THREE.Line(geo, new THREE.LineBasicMaterial({ color: 0xffee55 }));
+  scene.add(l);
+  tracers.push({ l, t: performance.now() + 80 });
+}
+
+// socket events
+socket.on('init', (d) => {
+  myId = d.id;
+  d.boxes.forEach(addBox);
+  d.players.forEach((p) => {
+    if (p.id === myId) { me.x = p.x; me.y = p.y; me.z = p.z; }
+    else addOther(p);
+  });
+  stormMesh.scale.set(d.storm, 1, d.storm);
+  updateHud();
+});
+socket.on('join', (p) => addOther(p));
+socket.on('move', (d) => {
+  const o = others[d.id];
+  if (o) { o.tx = d.x; o.ty = d.y; o.tz = d.z; o.ry = d.ry; }
+});
+socket.on('leave', (id) => {
+  if (others[id]) { scene.remove(others[id].g); delete others[id]; }
+});
+socket.on('box', addBox);
+socket.on('unbox', removeBox);
+socket.on('shot', tracer);
+socket.on('storm', (r) => stormMesh.scale.set(r, 1, r));
+socket.on('hp', (d) => {
+  if (d.id === myId) {
+    if (d.hp < me.hp) { $('flash').style.opacity = 0.4; setTimeout(() => ($('flash').style.opacity = 0), 120); }
+    me.hp = d.hp;
+    updateHud();
+  }
+});
+socket.on('dead', (d) => {
+  if (d.id === myId) { me.dead = true; showMsg('Eliminated by ' + d.by, 0); }
+  else if (others[d.id]) others[d.id].g.visible = false;
+});
+socket.on('respawn', (d) => {
+  if (d.id === myId) {
+    me.x = d.x; me.z = d.z; me.y = 0; me.vy = 0; me.hp = 100; me.dead = false;
+    $('msg').style.display = 'none';
+    updateHud();
+  } else if (others[d.id]) {
+    const o = others[d.id];
+    o.g.position.set(d.x, 0, d.z);
+    o.tx = d.x; o.ty = 0; o.tz = d.z;
+    o.g.visible = true;
+  }
+});
+socket.on('board', (list) => {
+  $('board').innerHTML = '<b>Kills</b><br>' + list.map((p) => p.name + ': ' + p.kills).join('<br>');
+});
+
+// input
+const keys = {};
+let yaw = 0, pitch = 0, firing = false;
+addEventListener('keydown', (e) => {
+  keys[e.code] = true;
+  if (e.code === 'KeyQ' && myId && !me.dead) {
+    const fx = -Math.sin(yaw), fz = -Math.cos(yaw);
+    const rot = Math.abs(fx) > Math.abs(fz) ? 1 : 0;
+    socket.emit('build', { x: me.x + fx * 4, z: me.z + fz * 4, rot });
+  }
+});
+addEventListener('keyup', (e) => (keys[e.code] = false));
+renderer.domElement.addEventListener('click', () => renderer.domElement.requestPointerLock());
+addEventListener('mousedown', () => { if (document.pointerLockElement) firing = true; });
+addEventListener('mouseup', () => (firing = false));
+addEventListener('mousemove', (e) => {
+  if (!document.pointerLockElement) return;
+  yaw -= e.movementX * 0.0025;
+  pitch -= e.movementY * 0.0025;
+  pitch = Math.max(-1.2, Math.min(1.2, pitch));
+});
+
+const R = 0.5;
+function collide() {
+  for (const b of boxes) {
+    if (me.y >= b.h) continue;
+    const hx = b.w / 2 + R, hz = b.d / 2 + R;
+    const dx = me.x - b.x, dz = me.z - b.z;
+    if (Math.abs(dx) < hx && Math.abs(dz) < hz) {
+      const px = hx - Math.abs(dx), pz = hz - Math.abs(dz);
+      if (px < pz) me.x = b.x + (dx >= 0 ? 1 : -1) * hx;
+      else me.z = b.z + (dz >= 0 ? 1 : -1) * hz;
+    }
+  }
+}
+
+// game loop
+const v = new THREE.Vector3();
+let last = performance.now(), lastSend = 0, lastFire = 0;
+function loop(now) {
+  requestAnimationFrame(loop);
+  const dt = Math.min(0.05, (now - last) / 1000);
+  last = now;
+  if (!myId) { renderer.render(scene, camera); return; }
+
+  const fx = -Math.sin(yaw), fz = -Math.cos(yaw);
+  const rx = Math.cos(yaw), rz = -Math.sin(yaw);
+
+  if (!me.dead) {
+    const sp = (keys.ShiftLeft || keys.ShiftRight ? 11 : 7) * dt;
+    let mx = 0, mz = 0;
+    if (keys.KeyW) { mx += fx; mz += fz; }
+    if (keys.KeyS) { mx -= fx; mz -= fz; }
+    if (keys.KeyD) { mx += rx; mz += rz; }
+    if (keys.KeyA) { mx -= rx; mz -= rz; }
+    const l = Math.hypot(mx, mz) || 1;
+    me.x += (mx / l) * sp;
+    me.z += (mz / l) * sp;
+    if (keys.Space && me.y === 0) me.vy = 11;
+    me.vy -= 30 * dt;
+    me.y += me.vy * dt;
+    if (me.y <= 0) { me.y = 0; me.vy = 0; }
+    me.x = Math.max(-95, Math.min(95, me.x));
+    me.z = Math.max(-95, Math.min(95, me.z));
+    collide();
+  }
+
+  meMesh.position.set(me.x, me.y, me.z);
+  meMesh.rotation.y = yaw;
+  meMesh.visible = !me.dead;
+
+  // camera
+  const cp = Math.cos(pitch);
+  const dirx = -Math.sin(yaw) * cp, diry = Math.sin(pitch), dirz = -Math.cos(yaw) * cp;
+  const eyeY = me.y + 1.6;
+  camera.position.set(me.x - dirx * 5 + rx, Math.max(0.4, eyeY - diry * 5 + 0.3), me.z - dirz * 5 + rz);
+  camera.lookAt(me.x + dirx * 40, eyeY + diry * 40, me.z + dirz * 40);
+
+  // shooting
+  if (firing && !me.dead && now - lastFire > 220) {
+    lastFire = now;
+    camera.getWorldDirection(v);
+    const tx = camera.position.x + v.x * 40, ty = camera.position.y + v.y * 40, tz = camera.position.z + v.z * 40;
+    socket.emit('shoot', { dx: tx - me.x, dy: ty - eyeY, dz: tz - me.z });
+  }
+
+  // send position
+  if (!me.dead && now - lastSend > 33) {
+    lastSend = now;
+    socket.emit('move', { x: me.x, y: me.y, z: me.z, ry: yaw });
+  }
+
+  // other players
+  for (const id in others) {
+    const o = others[id];
+    o.g.position.x += (o.tx - o.g.position.x) * 0.3;
+    o.g.position.y += (o.ty - o.g.position.y) * 0.3;
+    o.g.position.z += (o.tz - o.g.position.z) * 0.3;
+    o.g.rotation.y = o.ry;
+  }
+
+  // tracers
+  for (let i = tracers.length - 1; i >= 0; i--) {
+    if (now > tracers[i].t) {
+      scene.remove(tracers[i].l);
+      tracers[i].l.geometry.dispose();
+      tracers.splice(i, 1);
+    }
+  }
+
+  renderer.render(scene, camera);
+}
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>
