@@ -17,7 +17,7 @@ if (mapPath) app.get('/map.glb', (req, res) => res.sendFile(mapPath));
 
 app.use(express.static('public'));
 
-const MAP = 95;
+const MAP = 300;;
 const players = {};
 let wallId = 0;
 const built = [];
@@ -30,7 +30,7 @@ const boxes = USE_MAP ? [] : [
   { x: -15, z: 40, w: 6, d: 6, h: 5 }
 ];
 boxes.forEach((b, i) => (b.id = -(i + 1)));
-let storm = 100;
+let storm = MAP;;
 let stormHold = 0;
 
 const pub1 = (p) => ({ id: p.id, name: p.name, x: p.x, y: p.y, z: p.z, ry: p.ry, hp: p.hp, dead: p.dead });
@@ -103,7 +103,7 @@ io.on('connection', (socket) => {
   const s = spawn();
   const p = { id: socket.id, name, x: s.x, y: 0, z: s.z, ry: 0, hp: 100, dead: false, kills: 0, lastShot: 0, lastBuild: 0 };
   players[socket.id] = p;
-  socket.emit('init', { id: socket.id, players: pubAll(), boxes, storm });
+  socket.emit('init', { id: socket.id, players: pubAll(), boxes, storm, map: MAP });
   socket.broadcast.emit('join', pub1(p));
   sendBoard();
 
@@ -112,7 +112,7 @@ io.on('connection', (socket) => {
     const x = +d.x, y = +d.y, z = +d.z, ry = +d.ry;
     if (![x, y, z, ry].every(Number.isFinite)) return;
     p.x = Math.max(-MAP, Math.min(MAP, x));
-    p.y = Math.max(0, Math.min(30, y));
+    p.y = Math.max(0, Math.min(400, y));;
     p.z = Math.max(-MAP, Math.min(MAP, z));
     p.ry = ry;
     socket.broadcast.emit('move', { id: p.id, x: p.x, y: p.y, z: p.z, ry: p.ry });
@@ -173,7 +173,7 @@ io.on('connection', (socket) => {
 });
 
 setInterval(() => {
-  if (storm > 20) { storm -= 0.5; stormHold = 0; }
+  if (storm > 20) { storm -= MAP / 200; stormHold = 0; }
   else { stormHold++; if (stormHold > 20) { storm = 100; stormHold = 0; } }
   io.emit('storm', storm);
   for (const p of Object.values(players)) {
