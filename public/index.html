@@ -32,7 +32,10 @@ body{margin:0;overflow:hidden;font-family:Arial,sans-serif;color:#fff;user-selec
 import * as THREE from 'three';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 
-const MAP_SIZE = 190; // change this number to make your map bigger or smaller
+// ===== SETTINGS YOU CAN CHANGE =====
+const MAP_SCALE = 1;            // 1 = real size of the map file. Houses too small? try 2, 3, 5, 10
+const MAP_CAST_SHADOWS = true;  // set to false if the game is laggy
+// ===================================
 
 // speed helper for big maps (the game still works if this fails to load)
 let USE_BVH = false;
@@ -49,10 +52,13 @@ try {
 const name = (prompt('Your name?') || 'Player').slice(0, 12);
 const socket = io({ query: { name } });
 
+let limit = 95;   // play area half-size (comes from the server)
+let dropY = 29;   // height you drop from
+
 const scene = new THREE.Scene();
 scene.background = new THREE.Color(0x9fc5e8);
-scene.fog = new THREE.Fog(0x9fc5e8, 80, 320);
-const camera = new THREE.PerspectiveCamera(70, innerWidth / innerHeight, 0.1, 600);
+scene.fog = new THREE.Fog(0x9fc5e8, 150, 900);
+const camera = new THREE.PerspectiveCamera(70, innerWidth / innerHeight, 0.1, 1500);
 const renderer = new THREE.WebGLRenderer({ antialias: true });
 renderer.setSize(innerWidth, innerHeight);
 renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
@@ -66,20 +72,21 @@ addEventListener('resize', () => {
   renderer.setSize(innerWidth, innerHeight);
 });
 
-// lights + shadows
+// lights + shadows (the sun follows the player)
 scene.add(new THREE.HemisphereLight(0xbfdcff, 0x556b2f, 0.9));
 const sun = new THREE.DirectionalLight(0xfff2d6, 1.6);
 sun.position.set(60, 100, 40);
 sun.castShadow = true;
 sun.shadow.mapSize.set(2048, 2048);
-sun.shadow.camera.left = -120;
-sun.shadow.camera.right = 120;
-sun.shadow.camera.top = 120;
-sun.shadow.camera.bottom = -120;
-sun.shadow.camera.far = 300;
+sun.shadow.camera.left = -70;
+sun.shadow.camera.right = 70;
+sun.shadow.camera.top = 70;
+sun.shadow.camera.bottom = -70;
+sun.shadow.camera.far = 400;
 scene.add(sun);
+scene.add(sun.target);
 
-const ground = new THREE.Mesh(new THREE.PlaneGeometry(400, 400), new THREE.MeshStandardMaterial({ color: 0x3a9d3a }));
+const ground = new THREE.Mesh(new THREE.PlaneGeometry(4000, 4000), new THREE.MeshStandardMaterial({ color: 0x3a9d3a }));
 ground.rotation.x = -Math.PI / 2;
 ground.receiveShadow = true;
 scene.add(ground);
@@ -105,23 +112,28 @@ for (let i = 0; i < 60; i++) {
 // load the map
 const mapMeshes = [];
 let mapReady = false;
+const loadingEl = document.getElementById('loading');
 new GLTFLoader().load(
   '/map.glb',
   (gltf) => {
     const root = gltf.scene;
-    const box = new THREE.Box3().setFromObject(root);
-    const size = box.getSize(new THREE.Vector3());
-    root.scale.setScalar(MAP_SIZE / Math.max(size.x, size.z));
+    root.scale.setScalar(MAP_SCALE);
     root.updateMatrixWorld(true);
     const b2 = new THREE.Box3().setFromObject(root);
     const c = b2.getCenter(new THREE.Vector3());
+    const sz = b2.getSize(new THREE.Vector3());
     root.position.x -= c.x;
     root.position.z -= c.z;
     root.position.y -= b2.min.y;
+
+    let meshCount = 0, texCount = 0;
     root.traverse((o) => {
       if (o.isMesh) {
+        meshCount++;
+        const mats = Array.isArray(o.material) ? o.material : [o.material];
+        mats.forEach((m) => { if (m && m.map) texCount++; });
         if (USE_BVH) o.geometry.computeBoundsTree();
-        o.castShadow = false;
+        o.castShadow = MAP_CAST_SHADOWS;
         o.receiveShadow = true;
         mapMeshes.push(o);
       }
@@ -130,16 +142,24 @@ new GLTFLoader().load(
     root.updateMatrixWorld(true);
     fallbackTrees.forEach((o) => scene.remove(o));
     ground.position.y = -0.05;
+
+    dropY = Math.max(29, sz.y + 15);
+    me.y = dropY;
+    me.vy = 0;
     mapReady = true;
-    document.getElementById('loading').style.display = 'none';
+
+    loadingEl.style.top = '10px';
+    loadingEl.style.fontSize = '14px';
+    loadingEl.textContent = 'Map size: ' + Math.round(sz.x) + ' x ' + Math.round(sz.z) +
+      ' | height: ' + Math.round(sz.y) + ' | textures found: ' + texCount + ' | meshes: ' + meshCount;
+    setTimeout(() => (loadingEl.style.display = 'none'), 20000);
   },
   undefined,
   (err) => {
     console.error('Map failed to load', err);
     mapReady = true; // no map found, use the flat world
-    const el = document.getElementById('loading');
-    el.textContent = 'Map could not be loaded (using flat world). Press F12 to see why.';
-    setTimeout(() => (el.style.display = 'none'), 8000);
+    loadingEl.textContent = 'Map could not be loaded (using flat world). Press F12 to see why.';
+    setTimeout(() => (loadingEl.style.display = 'none'), 8000);
   }
 );
 
@@ -152,7 +172,7 @@ function floorY(x, y, z) {
   if (!mapMeshes.length) return 0;
   tmpO.set(x, y + 0.6, z);
   ray.set(tmpO, downDir);
-  ray.far = 80;
+  ray.far = 1000;
   const h = ray.intersectObjects(mapMeshes, false)[0];
   return h ? Math.max(0, h.point.y) : 0;
 }
@@ -170,10 +190,10 @@ function blocked(dx, dz) {
 
 // storm wall
 const stormMesh = new THREE.Mesh(
-  new THREE.CylinderGeometry(1, 1, 80, 64, 1, true),
+  new THREE.CylinderGeometry(1, 1, 300, 64, 1, true),
   new THREE.MeshBasicMaterial({ color: 0xaa44ff, transparent: true, opacity: 0.25, side: THREE.DoubleSide })
 );
-stormMesh.position.y = 40;
+stormMesh.position.y = 150;
 stormMesh.scale.set(100, 1, 100);
 scene.add(stormMesh);
 
@@ -266,9 +286,10 @@ function tracer(d) {
 // socket events
 socket.on('init', (d) => {
   myId = d.id;
+  limit = d.map || 95;
   d.boxes.forEach(addBox);
   d.players.forEach((p) => {
-    if (p.id === myId) { me.x = p.x; me.z = p.z; me.y = 29; me.vy = 0; }
+    if (p.id === myId) { me.x = p.x; me.z = p.z; me.y = dropY; me.vy = 0; }
     else addOther(p);
   });
   stormMesh.scale.set(d.storm, 1, d.storm);
@@ -299,7 +320,7 @@ socket.on('dead', (d) => {
 });
 socket.on('respawn', (d) => {
   if (d.id === myId) {
-    me.x = d.x; me.z = d.z; me.y = 29; me.vy = 0; me.hp = 100; me.dead = false;
+    me.x = d.x; me.z = d.z; me.y = dropY; me.vy = 0; me.hp = 100; me.dead = false;
     $('msg').style.display = 'none';
     updateHud();
   } else if (others[d.id]) {
@@ -372,8 +393,8 @@ function loop(now) {
     const stepX = (mx / l) * sp, stepZ = (mz / l) * sp;
     if (stepX && !blocked(Math.sign(stepX), 0)) me.x += stepX;
     if (stepZ && !blocked(0, Math.sign(stepZ))) me.z += stepZ;
-    me.x = Math.max(-95, Math.min(95, me.x));
-    me.z = Math.max(-95, Math.min(95, me.z));
+    me.x = Math.max(-limit, Math.min(limit, me.x));
+    me.z = Math.max(-limit, Math.min(limit, me.z));
     collide();
 
     const fl = floorY(me.x, me.y, me.z);
@@ -386,6 +407,10 @@ function loop(now) {
   meMesh.position.set(me.x, me.y, me.z);
   meMesh.rotation.y = yaw;
   meMesh.visible = !me.dead;
+
+  // sun follows the player so shadows stay sharp
+  sun.position.set(me.x + 60, me.y + 100, me.z + 40);
+  sun.target.position.set(me.x, me.y, me.z);
 
   // camera
   const cp = Math.cos(pitch);
